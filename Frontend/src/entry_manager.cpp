@@ -108,13 +108,14 @@ EntryManager::serialize_msg() {
                             ENTRY_BATCH_SIZE : _num_remain_entry;
     msg.append(1, static_cast<char>(need_add_size));
     total_bytes++;
+    uint8_t need_del_size = (_num_remain_key > ENTRY_BATCH_SIZE) ? 
+                            ENTRY_BATCH_SIZE : _num_remain_key;
+    // The controller reads both counts before the entries.
+    msg.append(1, static_cast<char>(need_del_size));
+    total_bytes++;
     msg.append(reinterpret_cast<char*>(_remain_entries), 
                need_add_size * sizeof(MiresgaOFTEntry_t));
     total_bytes += need_add_size * sizeof(MiresgaOFTEntry_t);
-    uint8_t need_del_size = (_num_remain_key > ENTRY_BATCH_SIZE) ? 
-                            ENTRY_BATCH_SIZE : _num_remain_key;
-    msg.append(1, static_cast<char>(need_del_size));
-    total_bytes++;
     msg.append(reinterpret_cast<char*>(_remain_keys), 
                need_del_size * sizeof(MiresgaOFTKey_t));
     total_bytes += need_del_size * sizeof(MiresgaOFTKey_t);

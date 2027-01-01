@@ -52,14 +52,12 @@ __attribute__((always_inline)) MiresgaFlowData_t* FlowTable::get_flow(MiresgaOFT
 }
 
 __attribute__((always_inline)) void FlowTable::remove_flow(MiresgaOFTKey_t& key) {
-    _flow_map[key.crc].visit(packed_key(key), [&](const auto& item) {
-        #ifdef DEBUG
-        char ip_str[INET_ADDRSTRLEN];
-        SPDLOG_LOGGER_DEBUG(logger, "Remove flow: key={}:{} state:{}", inet_ntop(AF_INET, &key.client_ip, ip_str, INET_ADDRSTRLEN), key.client_port, static_cast<int>(item.second->state));
-        #endif
-        delete item.second;
-    });
-    _flow_map[key.crc].erase(packed_key(key));
+    // Callers pass the key stored inside the flow itself: copy it before the flow is freed.
+    const uint8_t crc = key.crc;
+    const auto packed = packed_key(key);
+    MiresgaFlowData_t* flow = nullptr;
+    _flow_map[crc].erase_if(packed, [&flow](const auto& item) { flow = item.second; return true; });
+    delete flow;
 }
 
 __attribute__((always_inline)) std::vector<MiresgaOFTEntry_t> FlowTable::get_crc_entries(uint8_t crc) {

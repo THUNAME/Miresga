@@ -1,6 +1,7 @@
 #ifndef ENTRY_MANAGER_H_
 #define ENTRY_MANAGER_H_
 
+#include <deque>
 #include "fmt/format.h"
 #include "fmt/ranges.h"
 #include "spdlog/spdlog.h"
@@ -28,8 +29,8 @@ private:
     size_t _num_remain_entry;
     MiresgaOFTKey_t *_remain_keys;
     size_t _num_remain_key;
-    std::vector<moodycamel::ProducerToken> _producer_tokens;
-    std::vector<moodycamel::ProducerToken> _key_producer_tokens;
+    std::deque<moodycamel::ProducerToken> _producer_tokens;
+    std::deque<moodycamel::ProducerToken> _key_producer_tokens;
     EntryManager();
     ~EntryManager();
 public:
