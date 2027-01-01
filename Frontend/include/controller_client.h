@@ -32,9 +32,11 @@ private:
     std::thread _client_thread;
     std::thread _poll_thread;
     bool _exit_flag;
-    char _recv_buffer[ETH_FRAME_LEN];
+    char _recv_buffer[65536];
+    std::string _pending;  // Received bytes that are not handled yet
     int _epoll_fd;
     int _offload_timerfd;
+    size_t _get_message_size();
     bool _update_info();
     void _main_loop();
     void _poll_cq();

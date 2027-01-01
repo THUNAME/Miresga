@@ -2,20 +2,95 @@
 
 static auto logger = spdlog::stdout_color_mt("controller_client");
 
+// Returns the size of the first message in _pending, or 0 if it is not complete yet.
+size_t ControllerClient::_get_message_size()
+{
+    const size_t size = _pending.size();
+    if (size == 0) {
+        return 0;
+    }
+    auto byte_at = [this](size_t offset) { return static_cast<uint8_t>(_pending[offset]); };
+    size_t msg_size = 0;
+    switch (static_cast<MiresgaOperationType_t>(_pending[0])) {
+        case MiresgaOperationType_t::COMPLETE: {
+            msg_size = 1;
+            break;
+        }
+        case MiresgaOperationType_t::UPDATE_V_INFO: {
+            msg_size = 1 + sizeof(ServerInfo_t);
+            break;
+        }
+        case MiresgaOperationType_t::INIT_RDMA_ENGINE: {
+            if (size < 2) return 0;
+            msg_size = 2 + byte_at(1);
+            break;
+        }
+        case MiresgaOperationType_t::UPDATE_RDMA_INFO: {
+            if (size < 2) return 0;
+            msg_size = 2 + byte_at(1) * (1 + sizeof(RDMAInfo_t));
+            break;
+        }
+        case MiresgaOperationType_t::UPDATE_D_INDEX: {
+            if (size < 3) return 0;
+            msg_size = 3 + byte_at(1) * (1 + sizeof(ServerInfo_t)) + byte_at(2);
+            break;
+        }
+        case MiresgaOperationType_t::UPDATE_RULE: {
+            if (size < 3) return 0;
+            msg_size = 3;
+            size_t num_rules = byte_at(1) + byte_at(2);
+            for (size_t i = 0; i < num_rules; ++i) {
+                size_t name_end = _pending.find('\0', msg_size);
+                if (name_end == std::string::npos) return 0;
+                // An added rule also has a d_index and an offload flag.
+                msg_size = name_end + 1 + (i < byte_at(1) ? 2 : 0);
+            }
+            break;
+        }
+        case MiresgaOperationType_t::UPDATE_CRC:
+        case MiresgaOperationType_t::SYNC_OLD_DATA:
+        case MiresgaOperationType_t::RDMA_START:
+        case MiresgaOperationType_t::RDMA_STOP: {
+            // A list of (ID, number of CRCs, CRCs). RDMA_STOP has the stopped ID before the list.
+            size_t num_offset = (static_cast<MiresgaOperationType_t>(_pending[0]) == MiresgaOperationType_t::RDMA_STOP) ? 2 : 1;
+            if (size < num_offset + 1) return 0;
+            msg_size = num_offset + 1;
+            for (uint8_t i = 0; i < byte_at(num_offset); ++i) {
+                if (size < msg_size + 2) return 0;
+                msg_size += 2 + byte_at(msg_size + 1);
+            }
+            break;
+        }
+        default:
+            throw std::runtime_error("Unknown operation type");
+    }
+    return (size < msg_size) ? 0 : msg_size;
+}
+
 bool ControllerClient::_update_info() 
 {
-    size_t recv_size = 0;
-    if (_connector->recv_message(_recv_buffer, ETH_FRAME_LEN, recv_size) != MiresgaStatus_t::OK) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return true;
+    // TCP is a byte stream: one read can hold several messages or only part of one.
+    size_t msg_size = 0;
+    while ((msg_size = _get_message_size()) == 0) {
+        size_t recv_size = 0;
+        if (_connector->recv_message(_recv_buffer, sizeof(_recv_buffer), recv_size) != MiresgaStatus_t::OK) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return true;
+            }
+            SPDLOG_LOGGER_ERROR(logger, "Failed to receive message from Tofino");
+            throw std::runtime_error("Failed to receive message");
         }
-        SPDLOG_LOGGER_ERROR(logger, "Failed to receive message from Tofino");
-        throw std::runtime_error("Failed to receive message");
+        if (recv_size == 0) {
+            SPDLOG_LOGGER_ERROR(logger, "Connection with Tofino has been closed");
+            throw std::runtime_error("Connection closed");
+        }
+        _pending.append(_recv_buffer, recv_size);
     }
-    if (recv_size == 0) {
-        SPDLOG_LOGGER_ERROR(logger, "Connection with Tofino has been closed");
-        throw std::runtime_error("Connection closed");
+    if (msg_size > sizeof(_recv_buffer)) {
+        throw std::runtime_error("Message from Tofino is too large");
     }
+    memcpy(_recv_buffer, _pending.data(), msg_size);
+    _pending.erase(0, msg_size);
     MiresgaOperationType_t op_type = static_cast<MiresgaOperationType_t>(_recv_buffer[0]);
     switch(op_type) {
         case MiresgaOperationType_t::INIT_RDMA_ENGINE: {

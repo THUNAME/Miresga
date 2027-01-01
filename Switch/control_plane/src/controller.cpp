@@ -169,6 +169,7 @@ FrontendController_t::_remove_frontend(
     }
     close(fd);
     _socket_fd_2_id.erase(fd);
+    _fd_2_pending.erase(fd);
     _id_2_socket_fd.erase(id);
     _idle_ids.push(id);
     size_t num_crc = _id_2_num_crcs[id];
@@ -357,6 +358,170 @@ FrontendController_t::_update_rdma_info() {
     _state = WAIT_RDMA_INIT;
 }
 
+// Returns the size of the first message in the buffer, 0 if it is not complete yet, or -1 if its type is unknown.
+ssize_t 
+FrontendController_t::_get_message_size(
+    const std::string& buffer
+) {
+    size_t msg_size = 0;
+    if (buffer.empty()) {
+        return 0;
+    }
+    switch (static_cast<MiresgaOperationType_t>(buffer[0])) {
+        case (MiresgaOperationType_t::COMPLETE): {
+            msg_size = 1;
+            break;
+        }
+        case (MiresgaOperationType_t::RDMA_STOP): {
+            msg_size = 2;
+            break;
+        }
+        case (MiresgaOperationType_t::UPDATE_RDMA_INFO): {
+            if (buffer.size() < 2) {
+                return 0;
+            }
+            msg_size = 2 + static_cast<uint8_t>(buffer[1]) * (1 + sizeof(RDMAInfo_t));
+            break;
+        }
+        case (MiresgaOperationType_t::OFFLOAD_ENTRIES): {
+            if (buffer.size() < 3) {
+                return 0;
+            }
+            msg_size = 3 + static_cast<uint8_t>(buffer[1]) * sizeof(MiresgaOFTEntry_t) 
+                         + static_cast<uint8_t>(buffer[2]) * sizeof(MiresgaOFTKey_t);
+            break;
+        }
+        default:
+            return -1;
+    }
+    return (buffer.size() < msg_size) ? 0 : msg_size;
+}
+
+void 
+FrontendController_t::_handle_message(
+    int conn_fd,
+    uint8_t id,
+    char* recv_buffer
+) {
+    MiresgaOperationType_t op_type = static_cast<MiresgaOperationType_t>(recv_buffer[0]);
+    SPDLOG_LOGGER_DEBUG(logger, "Operation type: {}", static_cast<uint8_t>(op_type));
+    switch (op_type) {
+        case(MiresgaOperationType_t::UPDATE_RDMA_INFO): {
+            uint8_t num_update = recv_buffer[1];
+            size_t now_bytes = 2;
+            for (uint8_t i = 0; i < num_update; ++i) {
+                uint8_t remote_id = recv_buffer[now_bytes];
+                now_bytes++;
+                SPDLOG_LOGGER_DEBUG(logger, "Get RDMA info from {}: {}", id, remote_id);
+                _id_2_rdma_info[id][remote_id] = RDMAInfo_t();
+                memcpy(&_id_2_rdma_info[id][remote_id], recv_buffer + now_bytes, sizeof(RDMAInfo_t));
+                SPDLOG_LOGGER_DEBUG(logger, "gid: {:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}, qpn: 0x{:x}, addr: 0x{:x}, rkey: 0x{:x}",
+                                    _id_2_rdma_info[id][remote_id].gid[0], _id_2_rdma_info[id][remote_id].gid[1], _id_2_rdma_info[id][remote_id].gid[2], _id_2_rdma_info[id][remote_id].gid[3],
+                                    _id_2_rdma_info[id][remote_id].gid[4], _id_2_rdma_info[id][remote_id].gid[5], _id_2_rdma_info[id][remote_id].gid[6], _id_2_rdma_info[id][remote_id].gid[7],
+                                    _id_2_rdma_info[id][remote_id].gid[8], _id_2_rdma_info[id][remote_id].gid[9], _id_2_rdma_info[id][remote_id].gid[10], _id_2_rdma_info[id][remote_id].gid[11],
+                                    _id_2_rdma_info[id][remote_id].gid[12], _id_2_rdma_info[id][remote_id].gid[13], _id_2_rdma_info[id][remote_id].gid[14], _id_2_rdma_info[id][remote_id].gid[15],
+                                    _id_2_rdma_info[id][remote_id].qpn, _id_2_rdma_info[id][remote_id].addr, _id_2_rdma_info[id][remote_id].rkey);
+                now_bytes += sizeof(RDMAInfo_t);
+            }
+            _wait_rdma_info_ids.erase(id);
+            _wait_init_ids.insert(id);
+            assert(_state == WAIT_RDMA_INFO);
+            if (_wait_rdma_info_ids.size() == 0) {
+                SPDLOG_LOGGER_DEBUG(logger, "Updating RDMA info");
+                _update_rdma_info();
+            }
+            break;
+        }
+        case (MiresgaOperationType_t::RDMA_STOP): {
+            uint8_t stop_id = recv_buffer[1];
+            SPDLOG_LOGGER_DEBUG(logger, "Removing frontend: {}", stop_id);
+            _remove_frontend(stop_id);
+            break;
+        }
+        case (MiresgaOperationType_t::OFFLOAD_ENTRIES): {
+            SPDLOG_LOGGER_DEBUG(logger, "Adding offload entries");
+            uint8_t add_size = recv_buffer[1];
+            uint8_t del_size = recv_buffer[2];
+            size_t now_bytes = 3;
+            SPDLOG_LOGGER_DEBUG(logger, "Adding {} entries", add_size);
+            SPDLOG_LOGGER_DEBUG(logger, "Deleting {} entries", del_size);
+            std::vector<MiresgaOFTEntry_t> add_entries(reinterpret_cast<MiresgaOFTEntry_t*>(recv_buffer + now_bytes), 
+                                                      reinterpret_cast<MiresgaOFTEntry_t*>(recv_buffer + now_bytes + add_size * sizeof(MiresgaOFTEntry_t)));
+            now_bytes += add_size * sizeof(MiresgaOFTEntry_t);
+            std::vector<MiresgaOFTKey_t> del_keys(reinterpret_cast<MiresgaOFTKey_t*>(recv_buffer + now_bytes), 
+                                                  reinterpret_cast<MiresgaOFTKey_t*>(recv_buffer + now_bytes + del_size * sizeof(MiresgaOFTKey_t)));
+            _client->add_offload_entries(add_entries);
+            _client->del_offload_entries(del_keys);
+            break;
+        }
+        case (MiresgaOperationType_t::COMPLETE): {
+            if (_state == WAIT_RDMA_INIT) {
+                _wait_init_ids.erase(id);
+                if (_wait_init_ids.size() == 0) {
+                    SPDLOG_LOGGER_DEBUG(logger, "Starting RDMA engines");
+                    std::string added_start_msg = "";
+                    added_start_msg.append(1, static_cast<char>(RDMA_START));
+                    added_start_msg.append(1, static_cast<char>(_active_ids.size() - 1));
+                    for (auto& id : _active_ids) {
+                        if (id == _updating_id) {
+                            continue;
+                        }
+                        added_start_msg.append(1, static_cast<char>(id));
+                        added_start_msg.append(1, static_cast<char>(0));
+                        SPDLOG_LOGGER_DEBUG(logger, "Sending rdma start message to {}: {}", id, _updating_id);
+                        std::string start_msg = "";
+                        start_msg.append(1, static_cast<char>(RDMA_START));
+                        start_msg.append(1, static_cast<char>(1));
+                        start_msg.append(1, static_cast<char>(_updating_id));
+                        start_msg.append(1, static_cast<char>(_id_2_need_changed_crcs[id].size()));
+                        start_msg.append(reinterpret_cast<const char*>(_id_2_need_changed_crcs[id].data()), _id_2_need_changed_crcs[id].size());
+                        int other_fd = _id_2_socket_fd[id];
+                        if (send(other_fd, start_msg.c_str(), start_msg.size(), 0) < 0) {
+                            SPDLOG_LOGGER_ERROR(logger, "Failed to send rdma start message to {}: {}", id, _updating_id);
+                            throw std::runtime_error("Failed to send rdma start message");
+                        }
+                    }
+                    SPDLOG_LOGGER_DEBUG(logger, "Sending rdma start message to {}", _updating_id);
+                    int added_fd = _id_2_socket_fd[_updating_id];
+                    if (send(added_fd, added_start_msg.c_str(), added_start_msg.size(), 0) < 0) {
+                        SPDLOG_LOGGER_ERROR(logger, "Failed to send rdma start message to {}: {}", _updating_id, _updating_id);
+                        throw std::runtime_error("Failed to send rdma start message");
+                    }
+                    _state = WAIT_RDMA_SYNC;
+                    SPDLOG_LOGGER_DEBUG(logger, "Setting timerfd");
+                    itimerspec new_value;
+                    new_value.it_value.tv_sec = 0;
+                    new_value.it_value.tv_nsec = 500000000; // 500 ms
+                    new_value.it_interval.tv_sec = 0;
+                    new_value.it_interval.tv_nsec = 0;
+                    if (timerfd_settime(_timer_fd, 0, &new_value, nullptr) == -1) {
+                        SPDLOG_LOGGER_ERROR(logger, "Failed to set timerfd");
+                        throw std::runtime_error("Failed to set timerfd");
+                    }
+                }
+            }
+            else if(_state == WAIT_INIT_DINDEX) {
+                SPDLOG_LOGGER_DEBUG(logger, "Sending d_index table to {}", id);
+                std::string d_index_msg = _serializing_d_index_table();
+                if (send(conn_fd, d_index_msg.c_str(), d_index_msg.size(), 0) < 0) {
+                    SPDLOG_LOGGER_ERROR(logger, "Failed to send d_index table");
+                    throw std::runtime_error("Failed to send d_index table");
+                }
+                _state = WAIT_INIT_VINFO;
+            } else if(_state == WAIT_INIT_VINFO) {
+                SPDLOG_LOGGER_DEBUG(logger, "Sending virtual server info to {}", id);
+                std::string v_info_msg = _serializing_v_info();
+                if (send(conn_fd, v_info_msg.c_str(), v_info_msg.size(), 0) < 0) {
+                    SPDLOG_LOGGER_ERROR(logger, "Failed to send virtual server info");
+                    throw std::runtime_error("Failed to send virtual server info");
+                }
+                _add_frontend(id);
+            }
+            break;
+        }
+    }
+}
+
 void 
 FrontendController_t::_main_loop() {
     SPDLOG_LOGGER_DEBUG(logger, "Starting main loop");
@@ -418,8 +583,13 @@ FrontendController_t::_main_loop() {
             }
             else {
                 int conn_fd = events[n].data.fd;
-                uint8_t id = _socket_fd_2_id[conn_fd];
-                ssize_t recv_size = recv(conn_fd, recv_buffer, sizeof(recv_buffer), 0);
+                auto id_it = _socket_fd_2_id.find(conn_fd);
+                if (id_it == _socket_fd_2_id.end()) {
+                    // This frontend was removed while handling an earlier event.
+                    continue;
+                }
+                uint8_t id = id_it->second;
+                ssize_t recv_size = recv(conn_fd, recv_buffer, sizeof(recv_buffer), MSG_DONTWAIT);
                 if (recv_size < 0) {
                     if (errno != EAGAIN && errno != EWOULDBLOCK) {
                         if (errno == ECONNRESET) {
@@ -436,122 +606,27 @@ FrontendController_t::_main_loop() {
                     _remove_frontend(id);
                 }
                 else {
-                    MiresgaOperationType_t op_type = static_cast<MiresgaOperationType_t>(recv_buffer[0]);
-                    SPDLOG_LOGGER_DEBUG(logger, "Operation type: {}", static_cast<uint8_t>(op_type));
-                    switch (op_type) {
-                        case(MiresgaOperationType_t::UPDATE_RDMA_INFO): {
-                            uint8_t num_update = recv_buffer[1];
-                            size_t now_bytes = 2;
-                            for (uint8_t i = 0; i < num_update; ++i) {
-                                uint8_t remote_id = recv_buffer[now_bytes];
-                                now_bytes++;
-                                SPDLOG_LOGGER_DEBUG(logger, "Get RDMA info from {}: {}", id, remote_id);
-                                _id_2_rdma_info[id][remote_id] = RDMAInfo_t();
-                                memcpy(&_id_2_rdma_info[id][remote_id], recv_buffer + now_bytes, sizeof(RDMAInfo_t));
-                                SPDLOG_LOGGER_DEBUG(logger, "gid: {:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}, qpn: 0x{:x}, addr: 0x{:x}, rkey: 0x{:x}",
-                                                    _id_2_rdma_info[id][remote_id].gid[0], _id_2_rdma_info[id][remote_id].gid[1], _id_2_rdma_info[id][remote_id].gid[2], _id_2_rdma_info[id][remote_id].gid[3],
-                                                    _id_2_rdma_info[id][remote_id].gid[4], _id_2_rdma_info[id][remote_id].gid[5], _id_2_rdma_info[id][remote_id].gid[6], _id_2_rdma_info[id][remote_id].gid[7],
-                                                    _id_2_rdma_info[id][remote_id].gid[8], _id_2_rdma_info[id][remote_id].gid[9], _id_2_rdma_info[id][remote_id].gid[10], _id_2_rdma_info[id][remote_id].gid[11],
-                                                    _id_2_rdma_info[id][remote_id].gid[12], _id_2_rdma_info[id][remote_id].gid[13], _id_2_rdma_info[id][remote_id].gid[14], _id_2_rdma_info[id][remote_id].gid[15],
-                                                    _id_2_rdma_info[id][remote_id].qpn, _id_2_rdma_info[id][remote_id].addr, _id_2_rdma_info[id][remote_id].rkey);
-                                now_bytes += sizeof(RDMAInfo_t);
-                            }
-                            _wait_rdma_info_ids.erase(id);
-                            _wait_init_ids.insert(id);
-                            assert(_state == WAIT_RDMA_INFO);
-                            if (_wait_rdma_info_ids.size() == 0) {
-                                SPDLOG_LOGGER_DEBUG(logger, "Updating RDMA info");
-                                _update_rdma_info();
-                            }
+                    // TCP is a byte stream: one read can hold several messages or only part of one.
+                    _fd_2_pending[conn_fd].append(recv_buffer, recv_size);
+                    while (true) {
+                        // Handling a message may remove this frontend, so look it up every time.
+                        auto pending_it = _fd_2_pending.find(conn_fd);
+                        if (pending_it == _fd_2_pending.end()) {
                             break;
                         }
-                        case (MiresgaOperationType_t::RDMA_STOP): {
-                            uint8_t stop_id = recv_buffer[1];
-                            SPDLOG_LOGGER_DEBUG(logger, "Removing frontend: {}", stop_id);
-                            _remove_frontend(stop_id);
+                        std::string& pending = pending_it->second;
+                        ssize_t msg_size = _get_message_size(pending);
+                        if (msg_size < 0) {
+                            SPDLOG_LOGGER_ERROR(logger, "Unknown message type {} from frontend {}", static_cast<uint8_t>(pending[0]), id);
+                            _remove_frontend(id);
                             break;
                         }
-                        case (MiresgaOperationType_t::OFFLOAD_ENTRIES): {
-                            SPDLOG_LOGGER_DEBUG(logger, "Adding offload entries");
-                            uint8_t add_size = recv_buffer[1];
-                            uint8_t del_size = recv_buffer[2];
-                            size_t now_bytes = 3;
-                            SPDLOG_LOGGER_DEBUG(logger, "Adding {} entries", add_size);
-                            SPDLOG_LOGGER_DEBUG(logger, "Deleting {} entries", del_size);
-                            std::vector<MiresgaOFTEntry_t> add_entries(reinterpret_cast<MiresgaOFTEntry_t*>(recv_buffer + now_bytes), 
-                                                                      reinterpret_cast<MiresgaOFTEntry_t*>(recv_buffer + now_bytes + add_size * sizeof(MiresgaOFTEntry_t)));
-                            now_bytes += add_size * sizeof(MiresgaOFTEntry_t);
-                            std::vector<MiresgaOFTKey_t> del_keys(reinterpret_cast<MiresgaOFTKey_t*>(recv_buffer + now_bytes), 
-                                                                  reinterpret_cast<MiresgaOFTKey_t*>(recv_buffer + now_bytes + del_size * sizeof(MiresgaOFTKey_t)));
-                            _client->add_offload_entries(add_entries);
-                            _client->del_offload_entries(del_keys);
+                        if (msg_size == 0) {
                             break;
                         }
-                        case (MiresgaOperationType_t::COMPLETE): {
-                            if (_state == WAIT_RDMA_INIT) {
-                                _wait_init_ids.erase(id);
-                                if (_wait_init_ids.size() == 0) {
-                                    SPDLOG_LOGGER_DEBUG(logger, "Starting RDMA engines");
-                                    std::string added_start_msg = "";
-                                    added_start_msg.append(1, static_cast<char>(RDMA_START));
-                                    added_start_msg.append(1, static_cast<char>(_active_ids.size() - 1));
-                                    for (auto& id : _active_ids) {
-                                        if (id == _updating_id) {
-                                            continue;
-                                        }
-                                        added_start_msg.append(1, static_cast<char>(id));
-                                        added_start_msg.append(1, static_cast<char>(0));
-                                        SPDLOG_LOGGER_DEBUG(logger, "Sending rdma start message to {}: {}", id, _updating_id);
-                                        std::string start_msg = "";
-                                        start_msg.append(1, static_cast<char>(RDMA_START));
-                                        start_msg.append(1, static_cast<char>(1));
-                                        start_msg.append(1, static_cast<char>(_updating_id));
-                                        start_msg.append(1, static_cast<char>(_id_2_need_changed_crcs[id].size()));
-                                        start_msg.append(reinterpret_cast<const char*>(_id_2_need_changed_crcs[id].data()), _id_2_need_changed_crcs[id].size());
-                                        int other_fd = _id_2_socket_fd[id];
-                                        if (send(other_fd, start_msg.c_str(), start_msg.size(), 0) < 0) {
-                                            SPDLOG_LOGGER_ERROR(logger, "Failed to send rdma start message to {}: {}", id, _updating_id);
-                                            throw std::runtime_error("Failed to send rdma start message");
-                                        }
-                                    }
-                                    SPDLOG_LOGGER_DEBUG(logger, "Sending rdma start message to {}", _updating_id);
-                                    int added_fd = _id_2_socket_fd[_updating_id];
-                                    if (send(added_fd, added_start_msg.c_str(), added_start_msg.size(), 0) < 0) {
-                                        SPDLOG_LOGGER_ERROR(logger, "Failed to send rdma start message to {}: {}", _updating_id, _updating_id);
-                                        throw std::runtime_error("Failed to send rdma start message");
-                                    }
-                                    _state = WAIT_RDMA_SYNC;
-                                    SPDLOG_LOGGER_DEBUG(logger, "Setting timerfd");
-                                    itimerspec new_value;
-                                    new_value.it_value.tv_sec = 0;
-                                    new_value.it_value.tv_nsec = 500000000; // 500 ms
-                                    new_value.it_interval.tv_sec = 0;
-                                    new_value.it_interval.tv_nsec = 0;
-                                    if (timerfd_settime(_timer_fd, 0, &new_value, nullptr) == -1) {
-                                        SPDLOG_LOGGER_ERROR(logger, "Failed to set timerfd");
-                                        throw std::runtime_error("Failed to set timerfd");
-                                    }
-                                }
-                            }
-                            else if(_state == WAIT_INIT_DINDEX) {
-                                SPDLOG_LOGGER_DEBUG(logger, "Sending d_index table to {}", id);
-                                std::string d_index_msg = _serializing_d_index_table();
-                                if (send(conn_fd, d_index_msg.c_str(), d_index_msg.size(), 0) < 0) {
-                                    SPDLOG_LOGGER_ERROR(logger, "Failed to send d_index table");
-                                    throw std::runtime_error("Failed to send d_index table");
-                                }
-                                _state = WAIT_INIT_VINFO;
-                            } else if(_state == WAIT_INIT_VINFO) {
-                                SPDLOG_LOGGER_DEBUG(logger, "Sending virtual server info to {}", id);
-                                std::string v_info_msg = _serializing_v_info();
-                                if (send(conn_fd, v_info_msg.c_str(), v_info_msg.size(), 0) < 0) {
-                                    SPDLOG_LOGGER_ERROR(logger, "Failed to send virtual server info");
-                                    throw std::runtime_error("Failed to send virtual server info");
-                                }
-                                _add_frontend(id);
-                            }
-                            break;
-                        }
+                        std::string msg = pending.substr(0, msg_size);
+                        pending.erase(0, msg_size);
+                        _handle_message(conn_fd, id, msg.data());
                     }
                 }
             }

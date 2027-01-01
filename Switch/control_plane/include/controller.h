@@ -86,6 +86,7 @@ private:
     std::unordered_map<uint8_t, EgressPortEntry_t> _id_2_egress_port;
     std::unordered_map<uint8_t, int> _id_2_socket_fd;
     std::unordered_map<int, uint8_t> _socket_fd_2_id;
+    std::unordered_map<int, std::string> _fd_2_pending;  // Received bytes that are not handled yet
     std::unordered_map<uint8_t, std::unordered_map<uint8_t, RDMAInfo_t>> _id_2_rdma_info;
     std::unordered_map<uint8_t, size_t> _id_2_num_crcs;
     std::unordered_map<uint8_t, std::unordered_map<uint8_t, std::vector<uint8_t>>> _id_2_sync_crcs;
@@ -101,6 +102,8 @@ private:
     std::string _serializing_rule_table();
     std::string _serializing_d_index_table();
     std::string _serializing_v_info();
+    static ssize_t _get_message_size(const std::string& buffer);
+    void _handle_message(int conn_fd, uint8_t id, char* recv_buffer);
     void _main_loop();
     void _add_frontend(uint8_t id);
     void _remove_frontend(uint8_t id);
