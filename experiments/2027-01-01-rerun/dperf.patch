@@ -1,0 +1,620 @@
+diff --git a/Makefile b/Makefile
+index 2250eb9..73744a7 100644
+--- a/Makefile
++++ b/Makefile
+@@ -5,7 +5,7 @@ SRCS-y := src/main.c src/socket.c src/config.c src/client.c src/mbuf_cache.c src
+           src/net_stats.c src/flow.c src/work_space.c src/cpuload.c src/config_keyword.c\
+           src/socket_timer.c src/ip.c src/eth.c src/server.c src/dpdk.c src/ctl.c       \
+           src/icmp6.c src/neigh.c src/vxlan.c src/csum.c src/bond.c src/lldp.c\
+-          src/rss.c src/ip_list.c src/http_parse.c src/trace.c
++          src/rss.c src/ip_list.c src/http_parse.c src/trace.c src/latency.c
+ 
+ GCC_VERSION := $(shell gcc -dumpversion | cut -f1 -d.)
+ 
+@@ -56,14 +56,19 @@ CFLAGS += $(shell $(PKGCONF) --cflags libdpdk)
+ CFLAGS += $(CFLAGS_OPT)
+ 
+ #fix lower version pkg-config
+-LDFLAGS0 = $(shell $(PKGCONF) --static --libs libdpdk) -lpthread -lrte_net_bond -lrte_bus_pci -lrte_bus_vdev
++LDFLAGS0 = $(shell $(PKGCONF) --static --libs libdpdk) -lpthread $(shell ls $(shell $(PKGCONF) --variable=libdir libdpdk)/librte_net_bond.a >/dev/null 2>&1 && echo -lrte_net_bond) -lrte_bus_pci -lrte_bus_vdev
+ LDFLAGS1 = $(shell echo $(LDFLAGS0) | sed 's/-Wl,--whole-archive -Wl,--no-whole-archive -Wl,--export-dynamic/-Wl,--whole-archive/')
+ LDFLAGS2 = $(shell echo $(LDFLAGS1) | sed 's/.a -latomic/.a -Wl,--no-whole-archive -Wl,--export-dynamic -latomic/')
+ LDFLAGS += $(LDFLAGS2)
+ 
+-build/$(APP): $(SRCS-y)
+-	mkdir -p build
+-	gcc $(CFLAGS) $(SRCS-y) -o $@ $(LDFLAGS)
++OBJS := $(patsubst src/%.c,build/%.o,$(SRCS-y))
++
++build/$(APP): $(OBJS)
++	gcc $(CFLAGS) $(OBJS) -o $@ $(LDFLAGS)
++
++build/%.o: src/%.c $(wildcard src/*.h)
++	@mkdir -p build
++	gcc $(CFLAGS) -c $< -o $@
+ 
+ clean:
+ 	rm -rf build/
+diff --git a/src/bond.c b/src/bond.c
+index f847684..48f50cf 100644
+--- a/src/bond.c
++++ b/src/bond.c
+@@ -32,6 +32,7 @@
+ #include "net_stats.h"
+ #include "work_space.h"
+ 
++#ifdef DPERF_BOND
+ int bond_create(struct netif_port *port)
+ {
+     int port_id = 0;
+@@ -88,6 +89,24 @@ int bond_wait(struct netif_port *port)
+     return -1;
+ }
+ 
++#else
++int bond_create(__rte_unused struct netif_port *port)
++{
++    printf("Error: this DPDK has no bonding driver\n");
++    return -1;
++}
++
++int bond_config_slaves(__rte_unused struct netif_port *port)
++{
++    return -1;
++}
++
++int bond_wait(__rte_unused struct netif_port *port)
++{
++    return -1;
++}
++#endif
++
+ void bond_broadcast(struct work_space *ws, struct rte_mbuf *m)
+ {
+     int i = 0;
+diff --git a/src/bond.h b/src/bond.h
+index 391e247..2fb701f 100644
+--- a/src/bond.h
++++ b/src/bond.h
+@@ -20,8 +20,24 @@
+ #define __BOND_H
+ 
+ #include <stdbool.h>
++#if __has_include(<rte_eth_bond.h>)
+ #include <rte_eth_bond.h>
++#define DPERF_BOND 1
++#else
++/* NVIDIA's DPDK build has no bonding PMD. Bonded ports are refused at start-up. */
++#define BONDING_MODE_ROUND_ROBIN    0
++#define BONDING_MODE_ACTIVE_BACKUP  1
++#define BONDING_MODE_BALANCE        2
++#define BONDING_MODE_BROADCAST      3
++#define BONDING_MODE_8023AD         4
++#define BONDING_MODE_TLB            5
++#define BONDING_MODE_ALB            6
++#define BALANCE_XMIT_POLICY_LAYER2  0
++#define BALANCE_XMIT_POLICY_LAYER23 1
++#define BALANCE_XMIT_POLICY_LAYER34 2
++#endif
+ 
++struct rte_mbuf;
+ struct netif_port;
+ struct work_space;
+ int bond_create(struct netif_port *port);
+diff --git a/src/config.h b/src/config.h
+index 6f2f580..8bf0ee7 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -48,7 +48,7 @@
+ #define NEIGH_SEC           60
+ #define WAIT_DEFAULT        3
+ #define SLOW_START_DEFAULT  30
+-#define SLOW_START_MIN      10
++#define SLOW_START_MIN      1
+ #define SLOW_START_MAX      600
+ #define KEEPALIVE_REQ_NUM   32767  /* 15 bits */
+ 
+diff --git a/src/dpdk.c b/src/dpdk.c
+index 00dba1b..e6a4088 100644
+--- a/src/dpdk.c
++++ b/src/dpdk.c
+@@ -120,7 +120,8 @@ static int dpdk_eal_init(struct config *cfg, char *argv0)
+ #endif
+     char socket_mem[64] = "";
+     char file_prefix[64] = "";
+-    char *argv[6 + (NETIF_PORT_MAX * PCI_NUM_MAX* 2)] = {argv0, lcores, socket_mem,
++    char in_memory[16] = "--in-memory";
++    char *argv[7 + (NETIF_PORT_MAX * PCI_NUM_MAX* 2)] = {argv0, lcores, socket_mem,
+             file_prefix, log_level, NULL, NULL};
+ 
+ #if RTE_VERSION >= RTE_VERSION_NUM(20, 0, 0, 0)
+@@ -128,6 +129,10 @@ static int dpdk_eal_init(struct config *cfg, char *argv0)
+     argc++;
+ #endif
+ 
++    /* leave no hugepage or runtime files behind; also needs no write access to hugetlbfs */
++    argv[argc] = in_memory;
++    argc++;
++
+     sprintf(log_level, "--log-level=%d", cfg->log_level);
+     if (dpdk_set_socket_mem(cfg, socket_mem, file_prefix) < 0) {
+         printf("dpdk_set_socket_mem fail\n");
+diff --git a/src/http.c b/src/http.c
+index 97ee494..1dac457 100644
+--- a/src/http.c
++++ b/src/http.c
+@@ -151,7 +151,17 @@ void http_set_payload(struct config *cfg, char *payload)
+             if (cfg->server) {
+                 http_set_payload_server(cfg, http_rsp[i], MBUF_DATA_SIZE, cfg->payload_size[i]);
+             } else {
++                char path[HTTP_PATH_MAX];
++                char *mark = NULL;
++
++                strcpy(path, cfg->http_path);
++                mark = strstr(cfg->http_path, "%d");
++                if (mark) {
++                    *mark = '1' + (i % 2);
++                    memmove(mark + 1, mark + 2, strlen(mark + 2) + 1);
++                }
+                 http_set_payload_client(cfg, http_req[i], MBUF_DATA_SIZE, cfg->payload_size[i]);
++                strcpy(cfg->http_path, path);
+             }
+         }
+     }
+diff --git a/src/http_parse.c b/src/http_parse.c
+index cd34a06..da240f6 100644
+--- a/src/http_parse.c
++++ b/src/http_parse.c
+@@ -314,4 +314,13 @@ int http_parse_run(struct socket *sk, const uint8_t *data, int data_len)
+         return HTTP_PARSE_OK;
+     }
+ }
++
++/* count body bytes that were received earlier, out of order */
++int http_parse_skip(struct socket *sk, int data_len)
++{
++    if ((sk->http_parse_state != HTTP_HEADER_DONE) || ((sk->http_flags & HTTP_F_CONTENT_LENGTH) == 0)) {
++        return HTTP_PARSE_ERR;
++    }
++    return http_parse_body(sk, NULL, data_len);
++}
+ #endif
+diff --git a/src/http_parse.h b/src/http_parse.h
+index 73add20..374cb3f 100644
+--- a/src/http_parse.h
++++ b/src/http_parse.h
+@@ -53,6 +53,7 @@ enum {
+  *  -1  error
+  * */
+ int http_parse_run(struct socket *sk, const uint8_t *data, int data_len);
++int http_parse_skip(struct socket *sk, int data_len);
+ 
+ 
+ #endif
+diff --git a/src/latency.c b/src/latency.c
+new file mode 100644
+index 0000000..a5988b5
+--- /dev/null
++++ b/src/latency.c
+@@ -0,0 +1,126 @@
++#include "latency.h"
++
++#include <stdlib.h>
++#include <rte_cycles.h>
++#include "config.h"
++#include "tick.h"
++
++struct latency {
++    uint64_t skip_until;    /* warm-up: ignore requests sent before this */
++    uint64_t num;
++    uint64_t over;
++    double sum_us;
++    double max_us;
++    uint32_t fine[LAT_FINE_NUM];
++    uint32_t coarse[LAT_COARSE_NUM];
++};
++
++static struct latency *g_lat_all[THREAD_NUM_MAX];
++static __thread struct latency *g_lat;
++
++/* LATENCY_SKIP_SEC: seconds of warm-up to leave out, default 0 */
++void latency_init(int id)
++{
++    const char *skip = getenv("LATENCY_SKIP_SEC");
++
++    g_lat = calloc(1, sizeof(struct latency));
++    if (g_lat == NULL) {
++        printf("Error: no memory for latency histogram\n");
++        exit(-1);
++    }
++    g_lat->skip_until = rte_rdtsc() + (uint64_t)(skip ? atoi(skip) : 0) * g_tsc_per_second;
++    g_lat_all[id] = g_lat;
++}
++
++void latency_add(uint64_t now_tsc, uint64_t req_tsc)
++{
++    double us = 0;
++    uint64_t idx = 0;
++
++    if ((req_tsc == 0) || (req_tsc < g_lat->skip_until)) {
++        return;
++    }
++
++    us = (double)(now_tsc - req_tsc) * 1e6 / g_tsc_per_second;
++    g_lat->num++;
++    g_lat->sum_us += us;
++    if (us > g_lat->max_us) {
++        g_lat->max_us = us;
++    }
++
++    idx = (uint64_t)(us * 10);
++    if (idx < LAT_FINE_NUM) {
++        g_lat->fine[idx]++;
++        return;
++    }
++
++    idx = (uint64_t)(us / 10);
++    if (idx < LAT_COARSE_NUM) {
++        g_lat->coarse[idx]++;
++    } else {
++        g_lat->over++;
++    }
++}
++
++static double latency_percentile(uint64_t total, double p)
++{
++    uint64_t want = (uint64_t)(total * p);
++    uint64_t seen = 0;
++    int i = 0;
++    int j = 0;
++
++    if (want >= total) {
++        want = total - 1;
++    }
++
++    for (i = 0; i < LAT_FINE_NUM; i++) {
++        for (j = 0; j < g_config.cpu_num; j++) {
++            seen += g_lat_all[j] ? g_lat_all[j]->fine[i] : 0;
++        }
++        if (seen > want) {
++            return (i + 0.5) / 10;
++        }
++    }
++
++    for (i = 0; i < LAT_COARSE_NUM; i++) {
++        for (j = 0; j < g_config.cpu_num; j++) {
++            seen += g_lat_all[j] ? g_lat_all[j]->coarse[i] : 0;
++        }
++        if (seen > want) {
++            return (i + 0.5) * 10;
++        }
++    }
++
++    return -1;  /* above 10 s */
++}
++
++/* after all workers have stopped */
++void latency_print(FILE *fp)
++{
++    int i = 0;
++    uint64_t num = 0;
++    uint64_t over = 0;
++    double sum = 0;
++    double max = 0;
++
++    for (i = 0; i < g_config.cpu_num; i++) {
++        if (g_lat_all[i]) {
++            num += g_lat_all[i]->num;
++            over += g_lat_all[i]->over;
++            sum += g_lat_all[i]->sum_us;
++            if (g_lat_all[i]->max_us > max) {
++                max = g_lat_all[i]->max_us;
++            }
++        }
++    }
++
++    if (num == 0) {
++        fprintf(fp, "LATENCY count=0\n");
++        return;
++    }
++
++    fprintf(fp, "LATENCY count=%lu mean_us=%.1f p50_us=%.2f p90_us=%.2f p99_us=%.2f p999_us=%.2f max_us=%.1f over_10s=%lu\n",
++        num, sum / num, latency_percentile(num, 0.50), latency_percentile(num, 0.90),
++        latency_percentile(num, 0.99), latency_percentile(num, 0.999), max, over);
++    fflush(fp);
++}
+diff --git a/src/latency.h b/src/latency.h
+new file mode 100644
+index 0000000..31eca4a
+--- /dev/null
++++ b/src/latency.h
+@@ -0,0 +1,15 @@
++#ifndef __LATENCY_H
++#define __LATENCY_H
++
++#include <stdint.h>
++#include <stdio.h>
++
++/* Request latency histogram, one per worker. 0.1 us buckets up to 10 ms, 10 us buckets up to 10 s. */
++#define LAT_FINE_NUM    100000
++#define LAT_COARSE_NUM  1000000
++
++void latency_init(int id);
++void latency_add(uint64_t now_tsc, uint64_t req_tsc);
++void latency_print(FILE *fp);
++
++#endif
+diff --git a/src/loop.h b/src/loop.h
+index 4eeaaf1..e9f4861 100644
+--- a/src/loop.h
++++ b/src/loop.h
+@@ -366,7 +366,11 @@ static inline void server_loop(struct work_space *ws, l3_input_t l3_input,
+     tt = &ws->time;
+     while (1) {
+         /* step 1. read and process mbufs */
+-        work += server_recv_mbuf(ws, l3_input, tcp_input, udp_input);
++        if (server_recv_mbuf(ws, l3_input, tcp_input, udp_input)) {
++            work++;
++            /* answer now: waiting for the 100us tick would be measured as latency */
++            work_space_tx_flush(ws);
++        }
+ 
+         /* step 2. process timer */
+         tick_time_update(tt);
+@@ -394,7 +398,14 @@ static inline void client_loop(struct work_space *ws, l3_input_t l3_input,
+     tt = &ws->time;
+     while (1) {
+         /* step 1. read and process mbufs */
+-        work += client_recv_mbuf(ws, l3_input, tcp_input, udp_input, client_launch);
++        if (client_recv_mbuf(ws, l3_input, tcp_input, udp_input, client_launch)) {
++            work++;
++            /* ACK now: waiting for the 100us tick would be measured as latency */
++            if (ws->ack_delay.next) {
++                tcp_ack_delay_flush(ws);
++            }
++            work_space_tx_flush(ws);
++        }
+ 
+         /* step 2. process timer */
+         tick_time_update(tt);
+diff --git a/src/main.c b/src/main.c
+index 2230f74..369d0de 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -27,6 +27,7 @@
+ #include "dpdk.h"
+ #include "ctl.h"
+ #include "neigh.h"
++#include "latency.h"
+ 
+ static int lcore_main(__rte_unused void *arg1)
+ {
+@@ -46,6 +47,7 @@ static int lcore_main(__rte_unused void *arg1)
+         exit(-1);
+     }
+ 
++    latency_init(id);
+     ws->start = 1;
+     ws->run_loop(ws);
+     work_space_close(ws);
+@@ -80,6 +82,9 @@ int main(int argc, char **argv)
+ 
+     dpdk_run(lcore_main, NULL);
+     ctl_thread_wait(thread);
++    if (g_config.server == 0) {
++        latency_print(stdout);
++    }
+     dpdk_close(&g_config);
+ 
+     return 0;
+diff --git a/src/mbuf_cache.c b/src/mbuf_cache.c
+index 93c7005..da1999f 100644
+--- a/src/mbuf_cache.c
++++ b/src/mbuf_cache.c
+@@ -19,6 +19,7 @@
+  */
+ 
+ #include "mbuf_cache.h"
++#include <stdlib.h>
+ 
+ #include <string.h>
+ 
+@@ -190,6 +191,10 @@ static int mbuf_data_push_tcp(struct mbuf_data *mdata)
+ 
+     memset(&th, 0, len);
+     th.th_win = htons(TCP_WIN);
++    /* raw window field; the Miresga front-end announces a window scale of 9 to the back-end */
++    if (getenv("DPERF_WIN")) {
++        th.th_win = htons(atoi(getenv("DPERF_WIN")));
++    }
+     th.th_off = 5;
+ 
+     mdata->l4_len = len;
+diff --git a/src/socket.h b/src/socket.h
+index 11acb24..67b9d9e 100644
+--- a/src/socket.h
++++ b/src/socket.h
+@@ -96,6 +96,12 @@ struct socket {
+     uint8_t http_frags:7;
+     uint8_t snd_window;
+     uint32_t snd_max;
++    uint64_t req_tsc;   /* latency: when the current request was first sent */
++    uint32_t ooo_start; /* client: one block received ahead of a gap, [ooo_start, ooo_end) */
++    uint32_t ooo_end;
++    uint8_t ooo;        /* 0, OOO_HELD or OOO_CLOSED */
++#define OOO_HELD   1
++#define OOO_CLOSED 2
+ #endif
+ };
+ 
+@@ -245,6 +251,9 @@ static inline void socket_dup(struct socket *dst, struct socket *src)
+         dst->keepalive = 0;
+     }
+     dst->timer_tsc = src->timer_tsc;
++#ifdef HTTP_PARSE
++    dst->req_tsc = src->req_tsc;
++#endif
+     dst->state = src->state;
+     net_stats_socket_dup();
+ }
+@@ -320,6 +329,7 @@ static inline void socket_close(struct socket *sk)
+ #ifdef HTTP_PARSE
+ static inline void socket_init_http(struct socket *sk)
+ {
++    sk->ooo = 0;
+     sk->http_length = 0;
+     sk->http_parse_state = 0;
+     sk->http_flags = 0;
+@@ -354,7 +364,12 @@ static inline void socket_server_open(__rte_unused struct socket_table *st, stru
+ #endif
+     sk->retrans = 0;
+     sk->keepalive_request_num = 0;
+-    sk->snd_nxt++;
++    if (th->th_ack != 0) {
++        /* Miresga: the SYN carries the ISN the switch used towards the client */
++        sk->snd_nxt = ntohl(th->th_ack);
++    } else {
++        sk->snd_nxt++;
++    }
+     sk->snd_una = sk->snd_nxt;
+ #ifdef HTTP_PARSE
+     sk->snd_window = 1;
+diff --git a/src/tcp.c b/src/tcp.c
+index 457d8ce..da7ced5 100644
+--- a/src/tcp.c
++++ b/src/tcp.c
+@@ -18,6 +18,7 @@
+  *         Jianzhang Peng (pengjianzhang@gmail.com)
+  */
+ 
++#include "latency.h"
+ #include "tcp.h"
+ #include "udp.h"
+ #include "config.h"
+@@ -476,6 +477,9 @@ static inline void tcp_client_process_syn_ack(struct work_space *ws, struct sock
+         sk->rcv_nxt = seq + 1;
+         sk->snd_una = ack;
+         sk->state = SK_ESTABLISHED;
++#ifdef HTTP_PARSE
++        sk->req_tsc = rte_rdtsc();
++#endif
+         tcp_reply(ws, sk, TH_ACK | TH_PUSH);
+     } else if (sk->state == SK_ESTABLISHED) {
+         /* ack lost */
+@@ -495,6 +499,46 @@ out:
+     mbuf_free2(m);
+ }
+ 
++#ifdef MIRESGA_DEBUG
++static __thread int g_dbg_num;
++#define DBG_DROP(ws, sk, th, len) do { if (g_dbg_num++ < 6000) { \
++    printf("DBG %s t=%lu port=%u seq=%u ack=%u len=%u | rcv_nxt=%u snd_una=%u snd_nxt=%u st=%d ooo=%d [%u,%u) parse=%d left=%ld rt=%d\n", \
++    (ws)->server ? "srv" : "cli", (unsigned long)(rte_rdtsc() / (g_tsc_per_second / 1000000)), ntohs((ws)->server ? (th)->th_sport : (th)->th_dport), \
++    ntohl((th)->th_seq), ntohl((th)->th_ack), (len), (sk)->rcv_nxt, (sk)->snd_una, (sk)->snd_nxt, (sk)->state, (sk)->ooo, \
++    (sk)->ooo_start, (sk)->ooo_end, (sk)->http_parse_state, (long)(sk)->http_length, (sk)->retrans); } } while (0)
++#else
++#define DBG_DROP(ws, sk, th, len) do { } while (0)
++#endif
++
++#ifdef HTTP_PARSE
++/* Client: hold data that overtook older packets (a flow moving from the front-end to the switch is
++ * reordered once), as a kernel receiver does. It is ACKed and counted when the gap closes. The two
++ * paths each keep their order, so one contiguous block is enough. */
++static inline bool tcp_client_hold(struct work_space *ws, struct socket *sk, struct tcphdr *th, uint16_t data_len)
++{
++    uint32_t ack = ntohl(th->th_ack);
++    uint32_t seq = ntohl(th->th_seq);
++
++    if ((ws->http == 0) || (sk->state != SK_ESTABLISHED) || (data_len == 0) ||
++        (th->th_flags & (TH_FIN | TH_SYN | TH_RST)) || (ack != sk->snd_nxt) || !tcp_seq_gt(seq, sk->rcv_nxt)) {
++        return false;
++    }
++
++    if (sk->ooo == 0) {
++        sk->ooo = OOO_HELD;
++        sk->ooo_start = seq;
++        sk->ooo_end = seq + data_len;
++        net_stats_pkt_lost();
++        return true;
++    }
++    if (seq == sk->ooo_end) {
++        sk->ooo_end += data_len;
++        return true;
++    }
++    return false;
++}
++#endif
++
+ static inline bool tcp_check_sequence(struct work_space *ws, struct socket *sk, struct tcphdr *th, uint16_t data_len)
+ {
+     uint32_t ack = ntohl(th->th_ack);
+@@ -514,6 +558,12 @@ static inline bool tcp_check_sequence(struct work_space *ws, struct socket *sk,
+             /* skip syn  */
+             sk->snd_una = ack;
+             sk->rcv_nxt = seq + data_len;
++#ifdef HTTP_PARSE
++            if ((sk->ooo == OOO_HELD) && (sk->rcv_nxt == sk->ooo_start)) {
++                sk->rcv_nxt = sk->ooo_end;
++                sk->ooo = OOO_CLOSED;
++            }
++#endif
+ 
+             if (ws->send_window == 0) {
+                 if (snd_last != ack) {
+@@ -705,6 +755,7 @@ static inline void tcp_server_process_data(struct work_space *ws, struct socket
+         SOCKET_LOG_ENABLE(sk);
+         MBUF_LOG(m, "drop-bad-seq");
+         SOCKET_LOG(sk, "drop-bad-seq");
++        DBG_DROP(ws, sk, th, data_len);
+         net_stats_tcp_drop();
+         goto out;
+     }
+@@ -789,6 +840,12 @@ static inline uint8_t http_client_process_data(struct work_space *ws, struct soc
+     uint8_t http_frags = 0;
+ 
+     ret = http_parse_run(sk, data, data_len);
++    if (sk->ooo == OOO_CLOSED) {
++        sk->ooo = 0;
++        if (ret == HTTP_PARSE_OK) {
++            ret = http_parse_skip(sk, sk->ooo_end - sk->ooo_start);
++        }
++    }
+     if (ret == HTTP_PARSE_OK) {
+         if (sk->http_frags < 4) {
+             sk->http_frags++;
+@@ -798,6 +855,8 @@ static inline uint8_t http_client_process_data(struct work_space *ws, struct soc
+             return 0;
+         }
+     } else if (ret == HTTP_PARSE_END) {
++        latency_add(rte_rdtsc(), sk->req_tsc);
++        sk->req_tsc = 0;
+         http_frags = sk->http_frags;
+         socket_init_http(sk);
+         if (sk->keepalive && ((rx_flags & TH_FIN) == 0)) {
+@@ -830,6 +889,9 @@ static inline void tcp_send_keepalive_request(struct work_space *ws, struct sock
+ {
+     if (work_space_in_duration(ws)) {
+         sk->keepalive_request_num++;
++#ifdef HTTP_PARSE
++        sk->req_tsc = rte_rdtsc();
++#endif
+         tcp_reply(ws, sk, TH_ACK | TH_PUSH);
+         if (unlikely((g_config.keepalive_request_num > 0)
+                      && (sk->keepalive_request_num >= g_config.keepalive_request_num))) {
+@@ -851,10 +913,16 @@ static inline void tcp_client_process_data(struct work_space *ws, struct socket
+     uint16_t data_len = 0;
+ 
+     data = tcp_data_get(iph, th, &data_len);
++#ifdef HTTP_PARSE
++    if (tcp_client_hold(ws, sk, th, data_len)) {
++        goto out;
++    }
++#endif
+     if (tcp_check_sequence(ws, sk, th, data_len) == false) {
+         SOCKET_LOG_ENABLE(sk);
+         MBUF_LOG(m, "drop-bad-seq");
+         SOCKET_LOG(sk, "drop-bad-seq");
++        DBG_DROP(ws, sk, th, data_len);
+         net_stats_tcp_drop();
+         goto out;
+     }
