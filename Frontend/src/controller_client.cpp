@@ -334,9 +334,8 @@ ControllerClient::_poll_cq() {
             } else if(wc->opcode == IBV_WC_RECV_RDMA_WITH_IMM){
                 uint32_t imm_data = wc->imm_data;
                 SPDLOG_LOGGER_DEBUG(logger, "Received RDMA with IMM. RDMA Engine ID: {}, IMM data: {}", id, imm_data);
-                void* recv_addr = _rdma_manager->get_recv_addr(id);
-                std::vector<Operation_t> operations(reinterpret_cast<Operation_t*>(recv_addr), 
-                                                    reinterpret_cast<Operation_t*>(recv_addr) + imm_data);
+                // Empty if the engine has been removed in the meantime.
+                std::vector<Operation_t> operations = _rdma_manager->get_recv_operations(id, imm_data);
                 for (auto& op : operations) {
                     if (op.type == OperationType_t::INSERT) {
                         MiresgaFlowData_t* flow_data = new MiresgaFlowData_t;

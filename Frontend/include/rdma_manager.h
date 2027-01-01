@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 #include <stdexcept>
+#include <shared_mutex>
 #include <arpa/inet.h>
 #include <sys/epoll.h>
 #include <unordered_set>
@@ -32,6 +33,9 @@ private:
     ibv_cq* _cq;
     int _epoll_fd;
     volatile bool _updating_flag;
+    // The controller thread adds and removes engines while the packet processors and the CQ thread use them.
+    // It takes this lock exclusively for every change. Other threads hold it shared while they use an engine.
+    std::shared_mutex _mutex;
     FlowTable* _flow_table;
     RDMAManager(const char* dev_name, int epoll_fd);
     ~RDMAManager();
@@ -51,7 +55,7 @@ public:
     void del_flow_data(MiresgaFlowData_t* flow_data);
     ibv_wc* poll_cq();
     void sub_remain_recv_wr(uint8_t id);
-    void* get_recv_addr(uint8_t id);
+    std::vector<Operation_t> get_recv_operations(uint8_t id, uint32_t num_operations);
 };
 
 #endif

@@ -98,6 +98,7 @@ RDMAEngine::RDMAEngine(
 ) {
     _remote_id = remote_id;
     _local_rdma_info = new RDMAInfo_t();
+    _remote_rdma_info = nullptr;  // Set by init_engine
     _send_buffer = reinterpret_cast<void*>(new char[RDMA_BUFFER_SIZE]);
     _send_mr = ibv_reg_mr(pd, _send_buffer, RDMA_BUFFER_SIZE, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ);
     if (unlikely(!_send_mr)) {

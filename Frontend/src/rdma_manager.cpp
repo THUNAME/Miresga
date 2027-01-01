@@ -122,7 +122,10 @@ std::string RDMAManager::add_engine(uint8_t id)
     msg.resize(sizeof(RDMAInfo_t) + 1);
     msg[0] = static_cast<char>(id);
     RDMAEngine* engine = new RDMAEngine(id, _pd, _cq, _local_gid, _epoll_fd);
-    _id_2_engines[id] = engine;
+    {
+        std::unique_lock lock(_mutex);
+        _id_2_engines[id] = engine;
+    }
     RDMAInfo_t* local_info = engine->get_local_rdma_info();
     SPDLOG_LOGGER_DEBUG(logger, "New RDMA Info - GID: {:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}, QPN: 0x{:x}, ADDR: 0x{:x}, RKEY: 0x{:x}",
                         local_info->gid.raw[0], local_info->gid.raw[1], local_info->gid.raw[2], local_info->gid.raw[3],
@@ -161,6 +164,7 @@ __attribute__((always_inline))
 void 
 RDMAManager::update_crcs(std::unordered_map<uint8_t, std::vector<uint8_t>>& id_2_crcs)
 {
+    std::unique_lock lock(_mutex);
     _updating_flag = true;
     SPDLOG_LOGGER_DEBUG(logger, "Updating CRC mappings for RDMA engines");
     _id_2_crcs = std::move(id_2_crcs);
@@ -178,14 +182,19 @@ void
 RDMAManager::remove_engine(uint8_t id, std::unordered_map<uint8_t, std::vector<uint8_t>>& id_2_crcs)
 {
     SPDLOG_LOGGER_DEBUG(logger, "Removing RDMA engine with ID: {}", id);
+    std::unique_lock lock(_mutex);
     _id_2_crcs.erase(id);
     auto it = _id_2_engines.find(id);
     if (unlikely(it == _id_2_engines.end())) {
         SPDLOG_LOGGER_ERROR(logger, "Engine ID {} not found", id);
         return;
     }
-    delete it->second;
+    RDMAEngine* engine = it->second;
     _id_2_engines.erase(it);
+    _id_2_remain_recv_wr.erase(id);
+    for (auto crc_it = _crc_2_id.begin(); crc_it != _crc_2_id.end();) {
+        crc_it = (crc_it->second == id) ? _crc_2_id.erase(crc_it) : std::next(crc_it);
+    }
     for (auto [id, crcs] : id_2_crcs) {
         _id_2_crcs[id].insert(_id_2_crcs[id].end(), crcs.begin(), crcs.end());
         SPDLOG_LOGGER_DEBUG(logger, "Engine ID {} now handles CRCs: {}", id, fmt::join(_id_2_crcs[id], ","));
@@ -193,6 +202,9 @@ RDMAManager::remove_engine(uint8_t id, std::unordered_map<uint8_t, std::vector<u
             _crc_2_id[crc] = id;
         }
     }
+    lock.unlock();
+    // No other thread can find the engine any more. Freeing it takes a while, so do not block them meanwhile.
+    delete engine;
 }
 
 __attribute__((always_inline)) 
@@ -207,7 +219,10 @@ RDMAManager::start_engine(uint8_t id)
     }
     it->second->post_recv_wr();
     it->second->post_recv_wr();
-    _id_2_remain_recv_wr[id] = 10;
+    {
+        std::unique_lock lock(_mutex);
+        _id_2_remain_recv_wr[id] = 10;
+    }
     // Set timerfd to start.
     it->second->sync_complete();
 }
@@ -229,6 +244,7 @@ RDMAManager::sync_states(uint8_t id) {
 __attribute__((always_inline)) 
 void 
 RDMAManager::sync_complete(uint8_t id) {
+    std::shared_lock lock(_mutex);
     auto it = _id_2_engines.find(id);
     if (it != _id_2_engines.end()) {
         SPDLOG_LOGGER_DEBUG(logger, "Syncing complete for RDMA engine {}", id);
@@ -253,14 +269,16 @@ RDMAManager::poll_cq() {
 }
 
 __attribute__((always_inline)) 
-void* 
-RDMAManager::get_recv_addr(uint8_t id) {
+std::vector<Operation_t>
+RDMAManager::get_recv_operations(uint8_t id, uint32_t num_operations) {
+    std::shared_lock lock(_mutex);
     auto it = _id_2_engines.find(id);
     if (unlikely(it == _id_2_engines.end())) {
         SPDLOG_LOGGER_ERROR(logger, "Engine ID {} not found", id);
-        return nullptr;
+        return {};
     }
-    return it->second->get_recv_addr();
+    Operation_t* operations = reinterpret_cast<Operation_t*>(it->second->get_recv_addr());
+    return std::vector<Operation_t>(operations, operations + num_operations);
 }
 
 __attribute__((always_inline)) 
@@ -278,6 +296,11 @@ __attribute__((always_inline))
 void 
 RDMAManager::add_flow_data(MiresgaFlowData_t* flow_data) {
     SPDLOG_LOGGER_DEBUG(logger, "Adding flow data to RDMA Manager");
+    std::shared_lock lock(_mutex);
+    if (_id_2_engines.empty()) {
+        // This is the only frontend, so there is no one to sync with.
+        return;
+    }
     uint8_t crc = flow_data->entry_data.key.crc;
     auto crc_it = _crc_2_id.find(crc);
     if (crc_it == _crc_2_id.end()) {
@@ -296,6 +319,10 @@ RDMAManager::add_flow_data(MiresgaFlowData_t* flow_data) {
 __attribute__((always_inline))
 void
 RDMAManager::del_flow_data(MiresgaFlowData_t* flow_data) {
+    std::shared_lock lock(_mutex);
+    if (_id_2_engines.empty()) {
+        return;
+    }
     uint8_t crc = flow_data->entry_data.key.crc;
     auto crc_it = _crc_2_id.find(crc);
     if (crc_it == _crc_2_id.end()) {
@@ -314,6 +341,10 @@ RDMAManager::del_flow_data(MiresgaFlowData_t* flow_data) {
 __attribute__((always_inline))
 void
 RDMAManager::sub_remain_recv_wr(uint8_t id) {
+    std::unique_lock lock(_mutex);
+    if (_id_2_engines.find(id) == _id_2_engines.end()) {
+        return;
+    }
     --_id_2_remain_recv_wr[id];
     if (_id_2_remain_recv_wr[id] < 5) {
         auto it = _id_2_engines.find(id);
