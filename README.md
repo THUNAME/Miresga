@@ -113,7 +113,35 @@ sudo su
 sh unload.sh ${iface_name}
 ```
 
-## IV. Third-Party Dependencies
+## IV. Experiment Log
+We ran Miresga again in January 2027 with two clients, two front-end servers and two back-end servers. The full log is in [experiments/2027-01-01-rerun](experiments/2027-01-01-rerun/README.md). It contains the setup, the method and every individual result, so you can check these measurements or repeat them on your own testbed.
+
+### 1. Throughput and Latency
+Each value is the mean of five runs. "Default" uses the stock Ubuntu settings on the back-end servers. "Tuned" adds the kernel, NIC and CPU settings listed in the log.
+
+| Response size | Throughput, default (Gbps) | Throughput, tuned (Gbps) | P50 latency, default (µs) | P50 latency, tuned (µs) |
+|---|---|---|---|---|
+| 1KB | 21.5 | 23.0 | 99 | 93 |
+| 4KB | 57.7 | 62.2 | 114 | 115 |
+| 16KB | 102.5 | 98.0 | 124 | 110 |
+| 64KB | 183.1 | 181.0 | 190 | 175 |
+| 256KB | 168.4 | 172.1 | 401 | 360 |
+| 1MB | 174.3 | 178.6 | 1,164 | 846 |
+| 4MB | 161.2 | 174.1 | 3,460 | 2,909 |
+| 8MB | 174.0 | 177.5 | 5,948 | 5,357 |
+
+### 2. Failover
+We killed one of the two front-end servers while the clients were receiving about 100 Gbps in total. In 26 kills with the current code, the other front-end server always took over. Throughput was back above 90 Gbps within 0.3 s, and at most 0.22% of the connections failed.
+
+### 3. Bug Fixes
+We fixed five bugs during these tests:
+- The front-end server and the switch controller used a different field order in the offload message.
+- The front-end server could crash once offloading started, because of a stale queue pointer.
+- The front-end server used a flow after freeing it.
+- The front-end server and the switch controller could lose or misread control messages when TCP merged or split them.
+- A front-end server could crash when another front-end server failed.
+
+## V. Third-Party Dependencies
 
 This project includes the following third-party libraries as Git submodules:
 

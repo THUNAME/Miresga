@@ -1,8 +1,8 @@
 # Miresga re-run, 1 January 2027
 
-This log records a new run of Miresga on 1 January 2027.
+This log records a new run of Miresga on 1 January 2027. It covers throughput, latency and failover.
 
-Every individual run is in [results.csv](results.csv).
+Every throughput and latency run is in [results.csv](results.csv), and every failover run is in [failover.csv](failover.csv).
 
 ## Results
 
@@ -66,7 +66,7 @@ Two clients, two front-end servers and two back-end servers, each on its own 100
 
 ### Code
 
-- **Front-end:** commit c2509eb of this repository plus three fixes: the field order of the offload message, a stale pointer to the offload queue's producer token, and a use-after-free when a flow is removed. Without the token fix, the front-end crashed in our tests once offloading started.
+- **Front-end:** commit c2509eb of this repository plus three fixes: the field order of the offload message, a stale pointer to the offload queue's producer token, and a use-after-free when a flow is removed. Without the token fix, the front-end crashed in our tests once offloading started. The [failover test](#failover) led to two more fixes.
 - **Switch:** same data plane and controller sources as this repository, with `MAX_BATCH_SIZE` set to 256 instead of 64 and a modified CMake file.
 - **Agent:** same source with `DEBUG` turned off, loaded with `bpftool` and `tc` instead of `xdp_loader`.
 - **Rules:** requests are routed by URL path. Responses of 64 KB and larger are offloaded to the switch.
@@ -96,6 +96,36 @@ Two clients, two front-end servers and two back-end servers, each on its own 100
 - NIC rings of 8192 entries instead of 1024
 - CPU frequency governor `performance` instead of `powersave`
 
+## Failover
+
+Both clients opened new connections at a fixed rate and sent three requests on each, for about 50 Gbps per client. After 10 s we killed one front-end process with `SIGKILL`, alternating which one. Throughput comes from the clients' port counters, read about every 1 ms.
+
+With the code used above, the surviving front-end also crashed in 2 of 16 kills, and traffic stayed at zero for the rest of the run. We fixed two bugs:
+
+- **Crash of the surviving front-end:** it freed the sync state of the failed front-end while its packet threads could still be using it. We have no crash trace from the two failed runs. In a separate stress test of this code, the old version crashed 20 of 20 times and the fixed version 0 of 61.
+- **Lost control messages:** the switch controller and the front-ends treated every TCP read as exactly one message. At about 4,000 new connections per second, messages were merged or split, so offload updates were lost and the controller tried to remove front-ends that did not exist.
+
+With both fixes, there was no crash in 26 kills.
+
+| | Before the fixes | After the fixes | After the fixes, more connections |
+|---|---|---|---|
+| File size | 8MB | 8MB | 1MB |
+| New connections per second, both clients | 496 | 496 | 4,000 |
+| Kills | 8 | 20 | 6 |
+| Surviving front-end crashed | 1 | 0 | 0 |
+| Throughput before the kill, Gbps | 100–101 | 100–101 | 105 |
+| Lowest 0.1 s after the kill, Gbps | 55.5–70.5 | 57.5–86.8 | 58.4–60.5 |
+| Time until throughput stayed above 90 Gbps | 0.2–0.3 s | 0.1–0.3 s | 0.2 s |
+| Last packet sent to the killed front-end | 35–58 ms after the kill | 40–63 ms | 74–81 ms |
+| Failed connections | 0.04–0.56% | 0–0.20% | 0.04–0.22% |
+
+The ranges below the crash count cover the runs in which the surviving front-end stayed up. These runs are in failover.csv but not in the table:
+
+- **Five kills before the fixes**, including the other crash. They came within 10 minutes of an earlier kill, while Nginx still held dead connections from it on the same client ports. This stopped new connections for 0.1–0.2 s just before the kill. We cleared these connections before every later run.
+- **Three kills before the fixes with longer connections**, 30 requests over about 3 s. None of their 3,024 connections failed. Front-ends copy their state to each other every 100 ms, so the connections that fail are probably too new to have been copied.
+
+The ranges in the last column also leave out one run in which a client started late.
+
 ## Limits of this run
 
 - At 1 KB and 4 KB, the Nginx cores were close to fully busy, so the back ends limited throughput.
@@ -103,4 +133,6 @@ Two clients, two front-end servers and two back-end servers, each on its own 100
 - Latency was measured with one client generating load, so the background load was lower than in the throughput runs. It depends on the connection counts and windows above.
 - The client and front-end machine was shared with other users, and their load was not monitored during the tests.
 - The agent does not remove map entries when a client resets a connection. We reloaded it between rounds to avoid stale entries.
+- The failover test used two front-ends and at most 4,000 new connections per second. We killed a process, and did not test a power or network failure.
+- dperf waits 2 s before it resends a request, longer than a normal Linux client. This affects how long an interrupted request takes.
 - An earlier default-settings batch was discarded because a script error stopped most of its tests from running.
