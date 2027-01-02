@@ -1,0 +1,43 @@
+diff --git a/Backend/ingress_xdp.c b/Backend/ingress_xdp.c
+index 9e1dbf5..439c078 100755
+--- a/Backend/ingress_xdp.c
++++ b/Backend/ingress_xdp.c
+@@ -77,6 +77,12 @@ int ingress_xdp_prog(struct xdp_md *ctx) {
+         if(DEBUG) bpf_printk("Ingress: checksum: %u\n", tcp->check);
+         csum = bpf_csum_diff(&tcp->ack_seq, sizeof(tcp->ack_seq), &new_ack, sizeof(new_ack), csum);
+         tcp->ack_seq = new_ack;
++        if(tcp->rst) {
++            if(DEBUG) bpf_printk("Ingress: find RST\n");
++            bpf_map_delete_elem(&flow_map, &key);
++            bpf_map_delete_elem(&seq_map, &key);
++            goto out;
++        }
+         if(tcp->doff > 5) {
+             if(DEBUG) bpf_printk("Ingress:find options\n");
+ 
+@@ -125,12 +131,6 @@ int ingress_xdp_prog(struct xdp_md *ctx) {
+             goto out;
+         }
+ 
+-        if(tcp->rst) {
+-            if(DEBUG) bpf_printk("Ingress: find RST\n");
+-            bpf_map_delete_elem(&flow_map, &key);
+-            bpf_map_delete_elem(&seq_map, &key);
+-        }
+-        goto out;
+     }
+     else {
+         if(!tcp->syn) {
+diff --git a/Switch/control_plane/generate_config.py b/Switch/control_plane/generate_config.py
+index 480e0f2..b953b24 100644
+--- a/Switch/control_plane/generate_config.py
++++ b/Switch/control_plane/generate_config.py
+@@ -216,7 +216,7 @@ for i in range(len(config["client_servers_info"])):
+ for i in range(len(config["frontend_servers_info"])):
+     frontend_ip = config["frontend_servers_info"][i]["client_ip"]
+     frontend_mac = config["frontend_servers_info"][i]["client_mac"]
+-    frontend_egress_port = config["frontend_servers_info"][i]["egress_port"]
++    frontend_egress_port = config["frontend_servers_info"][i].get("client_egress_port", config["frontend_servers_info"][i]["egress_port"])
+     dest_to_egress_port_table_config["initial_entries"].append(
+         {
+             "keys": [

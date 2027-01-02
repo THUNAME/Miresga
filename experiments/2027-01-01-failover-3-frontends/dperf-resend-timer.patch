@@ -1,0 +1,84 @@
+--- a/src/socket.h
++++ b/src/socket.h
+@@ -100,6 +100,8 @@
+     uint32_t ooo_start; /* client: one block received ahead of a gap, [ooo_start, ooo_end) */
+     uint32_t ooo_end;
+     uint8_t ooo;        /* 0, OOO_HELD or OOO_CLOSED */
++    uint8_t rto_tick;   /* DPERF_RTO_MS: timer periods since snd_una last moved */
++    uint32_t rto_una;
+ #define OOO_HELD   1
+ #define OOO_CLOSED 2
+ #endif
+--- a/src/tcp.c
++++ b/src/tcp.c
+@@ -28,6 +28,8 @@
+ #include "socket.h"
+ #include "version.h"
+ #include "socket_timer.h"
++#include <stdlib.h>
++#include <stdio.h>
+ #include "loop.h"
+ #include "http_parse.h"
+ 
+@@ -1117,12 +1119,60 @@
+     return num;
+ }
+ 
++/* DPERF_RTO_MS: client resend timer in ms, doubled after every resend like Linux (data: 1, 2, 4, 8 periods apart;
++ * SYN: first after 1 s at 200 ms). Gives up after 40 periods: 8 s at 200 ms, same as stock dperf. Unset: stock behaviour. */
++static __thread uint64_t g_rto_tsc;
++static __thread int g_rto_ready;
++
++static inline void tcp_client_rto(struct work_space *ws, struct socket *sk)
++{
++    uint8_t t = 0;
++    bool due = false;
++
++    if ((g_rto_tsc == 0) || (sk->snd_nxt == sk->snd_una) || (sk->laddr == 0)) {
++        tcp_do_retransmit(ws, sk);
++        return;
++    }
++
++    if (sk->rto_una != sk->snd_una) {
++        sk->rto_una = sk->snd_una;
++        sk->rto_tick = 0;
++    }
++
++    t = ++sk->rto_tick;
++    if (sk->state == SK_SYN_SENT) {
++        due = (t == 5) || (t == 15) || (t == 35);
++    } else {
++        due = (t == 1) || (t == 3) || (t == 7) || (t == 15) || (t == 31);
++    }
++
++    if (t >= 40) {
++        sk->rto_tick = 0;
++        sk->retrans = RETRANSMIT_NUM_MAX - 1;
++        tcp_do_retransmit(ws, sk);
++    } else if (due) {
++        sk->retrans = 0;
++        tcp_do_retransmit(ws, sk);
++    } else {
++        socket_start_retransmit_timer(sk, work_space_tsc(ws));
++    }
++}
++
+ static int tcp_client_socket_timer_process(struct work_space *ws)
+ {
+     struct socket_timer *rt_timer = &g_retransmit_timer;
+     struct socket_timer *kp_timer = &g_keepalive_timer;
+ 
+-    socket_timer_run(ws, rt_timer, g_config.retransmit_timeout, tcp_do_retransmit);
++    if (unlikely(g_rto_ready == 0)) {
++        const char *ms = getenv("DPERF_RTO_MS");
++        g_rto_ready = 1;
++        if (ms && (atoi(ms) > 0)) {
++            g_rto_tsc = TSC_PER_SEC / 1000 * atoi(ms);
++            printf("client resend timer %d ms, doubling\n", atoi(ms));
++        }
++    }
++
++    socket_timer_run(ws, rt_timer, g_rto_tsc ? g_rto_tsc : g_config.retransmit_timeout, tcp_client_rto);
+     if (g_config.keepalive) {
+         socket_timer_run(ws, kp_timer, g_config.keepalive_request_interval, tcp_do_keepalive);
+     }
